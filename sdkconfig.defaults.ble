@@ -1,0 +1,33 @@
+#
+# BLE overlay — layered ON TOP of the other SDKCONFIG_DEFAULTS fragments for
+# the envs that enable ENABLE_TESLA_BLE (see platformio.ini):
+#   openevse_wifi_v1_16mb          -> sdkconfig.defaults;sdkconfig.defaults.ble
+#   openevse_wifi_tft_v1 (+_dev)   -> sdkconfig.defaults;tls;ble
+#   openevse_s3_lcd (+_dev, heapdebug) -> sdkconfig.defaults.esp32s3;s3lcd;tls;ble
+#
+# SEEDED FROM: nothing — these are project deltas. The shared
+# sdkconfig.defaults has BT on with the Bluedroid host; sdkconfig.defaults.s3lcd
+# turns BT off entirely (the S3 board did not need it). The Tesla BLE source
+# (src/tesla_ble_client.{h,cpp}) runs the yoziru/tesla-ble library, which brings
+# its own NimBLE host (NimBLE-Arduino) — it wants a NimBLE-enabled sdkconfig,
+# the same shape the S3 seed (sdkconfig.defaults.esp32s3) already carries.
+# Restated here rather than relying on that seed: on the S3 envs the s3lcd
+# fragment comes after it and would win, and the ESP32 envs never see it.
+#
+# WHY the overlap is fine: the IDF bt component's NimBLE host objects are
+# compiled but never linked — nothing in this firmware references
+# esp_nimble_init/esp_nimble_* directly, so the linker never pulls them and
+# NimBLE-Arduino's own bundled host provides the symbols.
+#
+# HAZARD: editing this file does NOT by itself trigger a cmake reconfigure —
+# PlatformIO only stats sdkconfig.defaults. Delete the generated
+# sdkconfig.<env> (e.g. sdkconfig.openevse_wifi_v1_16mb) after any change here.
+#
+
+CONFIG_BT_ENABLED=y
+# CONFIG_BT_BLUEDROID_ENABLED is not set
+CONFIG_BT_NIMBLE_ENABLED=y
+
+# Tesla protocol messages run up to ~2 KB in 18-byte frame chunks; a 512-byte
+# ATT MTU lets a notification carry a full frame fragment instead of several.
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=512
