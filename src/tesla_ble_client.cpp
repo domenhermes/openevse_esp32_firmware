@@ -261,7 +261,7 @@ bool TeslaBleClient::write_frame(const std::vector<uint8_t> &data)
 
   for (size_t i = 0; i < data.size(); i += TX_CHUNK_LENGTH) {
     size_t len = std::min(TX_CHUNK_LENGTH, data.size() - i);
-    tx_chunks_.emplace_back(data.begin() + i, data.begin() + len);
+    tx_chunks_.emplace_back(data.begin() + i, data.begin() + i + len);
   }
   return true;
 }
