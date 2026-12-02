@@ -15,7 +15,9 @@
 #include <string>
 #include <vector>
 
-// Tesla BLE vehicle data source -- library bring-up (plan slice 1).
+#include "tesla_ble_vehicle_data.h"
+
+// Tesla BLE vehicle data source -- library host + app wiring (plan slices 1+2).
 //
 // Host adapter for the yoziru/tesla-ble library: TeslaBLE::Vehicle drives the
 // Tesla BLE protocol and needs the host to provide a BleAdapter (frame
@@ -25,12 +27,14 @@
 //
 // TeslaBleClient wires that contract over NimBLE-Arduino and owns the GATT
 // client lifecycle (async connect, service discovery, notification
-// subscription, bounded TX chunk queue, reconnect). Nothing in the app
-// constructs it yet -- wiring it into the vehicle_data_src selection is the
-// next slice; this slice only proves the library compiles, links and fits.
+// subscription, bounded TX chunk queue, reconnect). Responses are mapped onto
+// the plain-data views of TeslaBleVehicleData, which owns the poll cadence
+// and feeds the EvseManager vehicle setters. Data-source selection
+// (vehicle_data_src) and the BLE config live in app_config; config changes
+// reach this module through tesla_ble_notify_config_changed().
 //
-// Not in this slice (later cards): pairing (key generation / whitelist send),
-// vehicle polling policy, app config, status JSON.
+// Not in this slice (card 3): the pairing web UI (charger-side key
+// generation + whitelist send), the config UI for these options.
 
 // GATT interface the Tesla vehicle exposes (service + RX/TX characteristics).
 #define TESLA_BLE_SERVICE_UUID "00000211-b2d1-43f0-9b88-960cebf8b91e"
@@ -44,6 +48,8 @@
 class TeslaBleNvsStorage : public TeslaBLE::StorageAdapter
 {
   public:
+    ~TeslaBleNvsStorage();
+
     bool begin();
 
     bool load(const std::string &key, std::vector<uint8_t> &buffer) override;
@@ -81,16 +87,39 @@ class TeslaBleClient : public NimBLEClientCallbacks
     //
     // `address` is the vehicle's MAC; `addr_type` 0 = public, 1 = random
     // (Tesla vehicles use random addresses -- the discovery step that finds
-    // the MAC knows the type). No pairing here: the key whitelist step is a
-    // later slice; until the car knows our key, polls return nothing useful.
+    // the MAC knows the type).
     bool begin(const char *address, const char *vin, uint8_t addr_type = 1);
 
-    // Pumps one TX chunk, the connection state machine and the library state
-    // machine. Call every loop() iteration.
+    // Releases the GATT client and stops polling. Called when the source is
+    // deselected or the vehicle address changes.
+    void stop();
+
+    // Pumps one TX chunk, the connection state machine, the library state
+    // machine and the vehicle-data poll cycle. Call every loop() iteration.
     void loop();
 
-    TeslaBLE::Vehicle &vehicle() { return *vehicle_; }
+    bool is_running() const { return vehicle_ != nullptr; }
     bool is_connected() const { return established_; }
+
+    // Poll cadence (seconds), forwarded to TeslaBleVehicleData.
+    void set_poll_intervals(uint32_t vcsec_s, uint32_t awake_s, uint32_t active_s,
+                            uint32_t sleep_timeout_s)
+    {
+      if (vehicle_data_) {
+        vehicle_data_->set_poll_intervals(vcsec_s, awake_s, active_s, sleep_timeout_s);
+      }
+    }
+
+    // /status helpers, backed by TeslaBleVehicleData.
+    int awake_state() const { return vehicle_data_ ? vehicle_data_->awake_state() : -1; }
+    uint32_t seconds_since_data(uint32_t now_ms) const
+    {
+      return vehicle_data_ ? vehicle_data_->seconds_since_data(now_ms) : 0;
+    }
+    bool is_key_rejected() const
+    {
+      return vehicle_data_ && vehicle_data_->is_key_rejected();
+    }
 
   private:
     friend class TeslaBleBleAdapter;
@@ -100,6 +129,7 @@ class TeslaBleClient : public NimBLEClientCallbacks
     void connection_lost();
     void schedule_reconnect();
     void drain_tx_queue();
+    void run_polls(uint32_t now_ms);
 
     // NimBLEClientCallbacks
     void onConnect(NimBLEClient *client) override;
@@ -117,6 +147,7 @@ class TeslaBleClient : public NimBLEClientCallbacks
     std::shared_ptr<TeslaBleNvsStorage> storage_;
     std::shared_ptr<TeslaBleBleAdapter> ble_adapter_;
     std::shared_ptr<TeslaBLE::Vehicle> vehicle_;
+    std::unique_ptr<TeslaBleVehicleData> vehicle_data_;
 
     NimBLEClient *nimble_client_ = nullptr;
     NimBLERemoteCharacteristic *write_char_ = nullptr;
@@ -129,6 +160,18 @@ class TeslaBleClient : public NimBLEClientCallbacks
     bool established_ = false;
     uint32_t reconnect_at_ = 0;
 };
+
+// Global instance
+extern TeslaBleClient teslaBleClient;
+
+// Boot-time bring-up: starts the source when vehicle_data_src selects it and
+// an address is configured. Call from setup().
+void tesla_ble_setup();
+
+// config_changed() hook: (re)configures the source when any tesla_ble_* option
+// or vehicle_data_src changes at runtime. No-op before tesla_ble_setup() so
+// the boot-time config load cannot start BLE before the app is up.
+void tesla_ble_notify_config_changed();
 
 #endif // ENABLE_TESLA_BLE
 

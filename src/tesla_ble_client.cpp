@@ -2,7 +2,11 @@
 
 #if ENABLE_TESLA_BLE
 
+#include "app_config.h"
 #include "debug.h"
+#include "input.h"
+
+#include <state_text.h>
 
 #include <algorithm>
 #include <cstdio>
@@ -36,8 +40,66 @@ static void tesla_ble_log_cb(TeslaBLE::LogLevel level, const char *tag, int line
 }
 
 // ---------------------------------------------------------------------------
+// Response mapping. The TeslaBleVehicleData logic is BLE-free so the simulator
+// can run it; these helpers translate the library's nanopb-generated types.
+// ---------------------------------------------------------------------------
+
+static TeslaBleVehicleStatusData map_vehicle_status(const VCSEC_VehicleStatus &s)
+{
+  TeslaBleVehicleStatusData d;
+
+  // vehicleSleepStatus is a plain enum (no presence flag); UNDEFINED means
+  // the car did not report a state.
+  auto asleep = TeslaBLE::state_text::sleep_status((int)s.vehicleSleepStatus);
+  d.has_sleep_status = asleep.has_value();
+  d.is_asleep = asleep.value_or(false);
+
+  if (s.has_closureStatuses) {
+    d.has_charge_port = true;
+    d.charge_port_open =
+        VCSEC_ClosureState_E_CLOSURESTATE_OPEN == s.closureStatuses.chargePort;
+  }
+  return d;
+}
+
+static TeslaBleChargeData map_charge_state(const CarServer_ChargeState &s)
+{
+  TeslaBleChargeData d;
+
+  d.is_charging = TeslaBLE::state_text::is_charging(s.charging_state.which_type);
+
+  if (s.which_optional_battery_level == CarServer_ChargeState_battery_level_tag) {
+    d.has_soc = true;
+    d.soc = s.optional_battery_level.battery_level;
+  }
+  if (s.which_optional_battery_range == CarServer_ChargeState_battery_range_tag) {
+    d.has_range = true;
+    d.range = s.optional_battery_range.battery_range;
+  }
+  if (s.which_optional_charge_limit_soc ==
+      CarServer_ChargeState_charge_limit_soc_tag) {
+    d.has_charge_limit = true;
+    d.charge_limit = s.optional_charge_limit_soc.charge_limit_soc;
+  }
+  if (s.which_optional_minutes_to_full_charge ==
+      CarServer_ChargeState_minutes_to_full_charge_tag) {
+    d.has_minutes_to_full = true;
+    d.minutes_to_full = s.optional_minutes_to_full_charge.minutes_to_full_charge;
+  }
+  return d;
+}
+
+// ---------------------------------------------------------------------------
 // TeslaBleNvsStorage
 // ---------------------------------------------------------------------------
+
+TeslaBleNvsStorage::~TeslaBleNvsStorage()
+{
+  if (handle_) {
+    nvs_close(handle_);
+    handle_ = 0;
+  }
+}
 
 bool TeslaBleNvsStorage::begin()
 {
@@ -114,6 +176,9 @@ bool TeslaBleBleAdapter::write(const std::vector<uint8_t> &data)
 // TeslaBleClient
 // ---------------------------------------------------------------------------
 
+// global instance
+TeslaBleClient teslaBleClient;
+
 bool TeslaBleClient::begin(const char *address, const char *vin, uint8_t addr_type)
 {
   if (!NimBLEDevice::isInitialized()) {
@@ -134,6 +199,26 @@ bool TeslaBleClient::begin(const char *address, const char *vin, uint8_t addr_ty
   vehicle_ = std::make_shared<TeslaBLE::Vehicle>(ble_adapter_, storage_);
   vehicle_->set_vin(vin);
 
+  // The feed owns the poll cadence and the EvseManager vehicle setters; the
+  // responses only pass through here. Cadence comes from the config via
+  // tesla_ble_apply_config().
+  vehicle_data_ = std::make_unique<TeslaBleVehicleData>(evse);
+
+  vehicle_->set_vehicle_status_callback([this](const VCSEC_VehicleStatus &s) {
+    vehicle_data_->on_vehicle_status(map_vehicle_status(s), millis());
+  });
+  vehicle_->set_charge_state_callback([this](const CarServer_ChargeState &s) {
+    vehicle_data_->on_charge_state(map_charge_state(s), millis());
+  });
+  vehicle_->set_closures_state_callback([this](const CarServer_ClosuresState &s) {
+    const bool sentry = s.has_sentry_mode_state &&
+        TeslaBLE::state_text::sentry_mode_active(s.sentry_mode_state.which_type);
+    vehicle_data_->on_closures_state(sentry, millis());
+  });
+  vehicle_->set_key_not_paired_callback([this]() {
+    vehicle_data_->on_key_not_paired(millis());
+  });
+
   nimble_client_ = NimBLEDevice::createClient();
   if (!nimble_client_) {
     return false;
@@ -143,6 +228,25 @@ bool TeslaBleClient::begin(const char *address, const char *vin, uint8_t addr_ty
 
   reconnect_at_ = millis();
   return true;
+}
+
+void TeslaBleClient::stop()
+{
+  if (nimble_client_) {
+    if (link_connected_) {
+      nimble_client_->disconnect();
+    }
+    // deleteClient frees the GATT client; a re-begin creates a fresh one.
+    NimBLEDevice::deleteClient(nimble_client_);
+    nimble_client_ = nullptr;
+  }
+  connection_lost();
+  established_ = false;
+  link_connected_ = false;
+  vehicle_data_ = nullptr;
+  vehicle_ = nullptr;
+  ble_adapter_ = nullptr;
+  storage_ = nullptr;
 }
 
 bool TeslaBleClient::write_frame(const std::vector<uint8_t> &data)
@@ -157,7 +261,7 @@ bool TeslaBleClient::write_frame(const std::vector<uint8_t> &data)
 
   for (size_t i = 0; i < data.size(); i += TX_CHUNK_LENGTH) {
     size_t len = std::min(TX_CHUNK_LENGTH, data.size() - i);
-    tx_chunks_.emplace_back(data.begin() + i, data.begin() + i + len);
+    tx_chunks_.emplace_back(data.begin() + i, data.begin() + len);
   }
   return true;
 }
@@ -176,6 +280,7 @@ void TeslaBleClient::connection_lost()
     established_ = false;
     // Resets peer sessions and pending requests for the next connection.
     vehicle_->set_connected(false);
+    vehicle_data_->on_link_lost(millis());
   }
   schedule_reconnect();
 }
@@ -218,16 +323,44 @@ void TeslaBleClient::drain_tx_queue()
   auto &chunk = tx_chunks_.front();
   // write without response: the Tesla characteristic does not ack writes.
   // One chunk per loop() iteration, like the ESPHome reference adapter -- a
-  // failed write stays queued and is retried on the next loop() iteration
-  // (no backoff/drop policy yet; lands with the wiring slice).
+  // failed write stays queued and is retried on the next loop() iteration.
   if (write_char_->writeValue(chunk.data(), chunk.size(), false)) {
     tx_chunks_.pop_front();
   }
 }
 
+void TeslaBleClient::run_polls(uint32_t now_ms)
+{
+  if (!vehicle_ || !vehicle_data_) {
+    return;
+  }
+
+  // The feed decides when a poll is due; it also skips its cadence while
+  // commands are queued, so the decision is asked with that state.
+  TeslaBlePollDecision decision =
+      vehicle_data_->poll(now_ms, established_,
+                          vehicle_->pending_command_count() > 0);
+
+  // Telemetry never wakes the car: both poll kinds go out NO_WAKE_SKIP, like
+  // the ESPHome reference component.
+  if (decision.vcsec_poll) {
+    vehicle_->vcsec_poll(TeslaBLE::WakePolicy::NO_WAKE_SKIP);
+  }
+  if (decision.infotainment_poll) {
+    DBUGLN("[TeslaBLE] polling vehicle data");
+    vehicle_->infotainment_poll(TeslaBLE::WakePolicy::NO_WAKE_SKIP);
+  }
+}
+
 void TeslaBleClient::loop()
 {
-  if (!nimble_client_ || !vehicle_) {
+  if (!vehicle_) {
+    // Not running (source not selected / not configured).
+    return;
+  }
+
+  if (!nimble_client_) {
+    // begin() failed to create the GATT client; nothing can recover it here.
     return;
   }
 
@@ -252,6 +385,7 @@ void TeslaBleClient::loop()
 
   drain_tx_queue();
   vehicle_->loop();
+  run_polls(millis());
 }
 
 void TeslaBleClient::onConnect(NimBLEClient *client)
@@ -274,6 +408,79 @@ void TeslaBleClient::onDisconnect(NimBLEClient *client, int reason)
   DEBUG_PORT.printf("[TeslaBLE] disconnected, reason %d\n", reason);
   link_connected_ = false;
   connection_lost();
+}
+
+// ---------------------------------------------------------------------------
+// App wiring: source selection + config changes.
+// ---------------------------------------------------------------------------
+
+// Applies the current config to the running state. Idempotent: it only starts,
+// stops or re-configures the client when the wanted state differs from the
+// running one. A cadence change applies live; a vehicle address or VIN change
+// needs a fresh Vehicle + GATT client, so it restarts the source.
+static void tesla_ble_apply_config()
+{
+  // What the client is currently running against; empty when stopped.
+  static String active_address;
+  static String active_vin;
+
+  const bool wanted = VEHICLE_DATA_SRC_TESLA_BLE == vehicle_data_src &&
+                      tesla_ble_address.length() > 0;
+
+  if (!wanted) {
+    if (teslaBleClient.is_running()) {
+      DEBUG_PORT.printf("[TeslaBLE] vehicle data source deselected, stopping\n");
+      teslaBleClient.stop();
+    }
+    active_address = "";
+    active_vin = "";
+    return;
+  }
+
+  if (teslaBleClient.is_running()) {
+    if (active_address == tesla_ble_address && active_vin == tesla_ble_vin) {
+      teslaBleClient.set_poll_intervals(tesla_ble_vcsec_poll_interval,
+                                        tesla_ble_poll_interval_awake,
+                                        tesla_ble_poll_interval_active,
+                                        tesla_ble_sleep_timeout);
+      return;
+    }
+    DEBUG_PORT.printf("[TeslaBLE] vehicle config changed, restarting\n");
+    teslaBleClient.stop();
+    active_address = "";
+    active_vin = "";
+  }
+
+  if (teslaBleClient.begin(tesla_ble_address.c_str(), tesla_ble_vin.c_str())) {
+    teslaBleClient.set_poll_intervals(tesla_ble_vcsec_poll_interval,
+                                      tesla_ble_poll_interval_awake,
+                                      tesla_ble_poll_interval_active,
+                                      tesla_ble_sleep_timeout);
+    active_address = tesla_ble_address;
+    active_vin = tesla_ble_vin;
+    DEBUG_PORT.printf("[TeslaBLE] vehicle data source started (%s)\n",
+                      tesla_ble_address.c_str());
+  } else {
+    DEBUG_PORT.printf("[TeslaBLE] failed to start vehicle data source\n");
+  }
+}
+
+// set by tesla_ble_setup(): the config_changed() hook fires during the boot
+// config load, long before the app is up, so runtime notifications must not
+// start BLE that early. The boot-time start happens in tesla_ble_setup().
+static bool tesla_ble_app_ready = false;
+
+void tesla_ble_setup()
+{
+  tesla_ble_app_ready = true;
+  tesla_ble_apply_config();
+}
+
+void tesla_ble_notify_config_changed()
+{
+  if (tesla_ble_app_ready) {
+    tesla_ble_apply_config();
+  }
 }
 
 #endif // ENABLE_TESLA_BLE
