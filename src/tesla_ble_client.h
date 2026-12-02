@@ -10,8 +10,10 @@
 #include <nvs.h>
 #include <vehicle.h>
 
+#include <atomic>
 #include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -101,12 +103,17 @@ class TeslaBleClient : public NimBLEClientCallbacks
     bool is_running() const { return vehicle_ != nullptr; }
     bool is_connected() const { return established_; }
 
-    // Poll cadence (seconds), forwarded to TeslaBleVehicleData.
+    // Poll cadence (seconds), forwarded to TeslaBleVehicleData. Clamped so a
+    // bad config value cannot make the cadence fire every loop() iteration or
+    // overflow the s*1000 conversion.
     void set_poll_intervals(uint32_t vcsec_s, uint32_t awake_s, uint32_t active_s,
                             uint32_t sleep_timeout_s)
     {
       if (vehicle_data_) {
-        vehicle_data_->set_poll_intervals(vcsec_s, awake_s, active_s, sleep_timeout_s);
+        vehicle_data_->set_poll_intervals(clamp_interval_s(vcsec_s),
+                                          clamp_interval_s(awake_s),
+                                          clamp_interval_s(active_s),
+                                          clamp_interval_s(sleep_timeout_s));
       }
     }
 
@@ -128,8 +135,15 @@ class TeslaBleClient : public NimBLEClientCallbacks
     void connected_setup();
     void connection_lost();
     void schedule_reconnect();
+    void enqueue_rx_frame(std::vector<uint8_t> &&frame);
+    void drain_rx_queue();
     void drain_tx_queue();
     void run_polls(uint32_t now_ms);
+
+    static uint32_t clamp_interval_s(uint32_t s)
+    {
+      return s < 1 ? 1 : (s > 65535 ? 65535 : s);
+    }
 
     // NimBLEClientCallbacks
     void onConnect(NimBLEClient *client) override;
@@ -142,6 +156,10 @@ class TeslaBleClient : public NimBLEClientCallbacks
     // ESPHome component uses the same numbers).
     static constexpr size_t TX_CHUNK_LENGTH = 18;
     static constexpr size_t TX_MAX_CHUNKS = 256;
+    // Bound on queued notifications; one loop() iteration drains them, so this
+    // only fills if the loop task stalls. Dropping a notification is a stream
+    // desync, but at that point the link is unrecoverable anyway.
+    static constexpr size_t RX_MAX_FRAMES = 16;
     static constexpr uint32_t RECONNECT_DELAY_MS = 5000;
 
     std::shared_ptr<TeslaBleNvsStorage> storage_;
@@ -153,11 +171,17 @@ class TeslaBleClient : public NimBLEClientCallbacks
     NimBLERemoteCharacteristic *write_char_ = nullptr;
     NimBLERemoteCharacteristic *read_char_ = nullptr;
 
+    // NimBLE fires the notify callbacks and onConnect/onDisconnect from its
+    // host task, so everything they touch is either moved onto the loop task
+    // via rx_frames_ or guarded below. All library calls (on_rx_data, loop,
+    // polls, write_frame) happen on the loop task only.
+    std::mutex queue_mutex_;
+    std::deque<std::vector<uint8_t>> rx_frames_;
     std::deque<std::vector<uint8_t>> tx_chunks_;
 
     NimBLEAddress peer_address_;
-    bool link_connected_ = false;
-    bool established_ = false;
+    std::atomic<bool> link_connected_ = false;
+    std::atomic<bool> established_ = false;
     uint32_t reconnect_at_ = 0;
 };
 

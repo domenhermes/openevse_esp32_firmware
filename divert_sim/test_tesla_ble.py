@@ -34,8 +34,9 @@ def _polls_between(rows, start, end):
 def test_charge_state_feeds_vehicle_setters():
     rows = run_scenario(SCENARIO)
 
-    # First infotainment poll fires at t=30 s (awake cadence); the response
-    # feeds all four vehicle values through the EvseManager setters.
+    # First infotainment poll fires at t=15 s (the t=10 s VCSEC wake opens a
+    # probe window whose immediate poll feeds all four vehicle values through
+    # the EvseManager setters).
     first_feed = next(
         r for r in rows
         if _num(r, "evse-001_vehicle_soc") >= 0
@@ -58,8 +59,8 @@ def test_cadence_follows_wake_state():
     # Asleep (300..700): the car is left alone -- no infotainment polls.
     assert not _polls_between(rows, 305, 695)
 
-    # Charging keeps the car active: fast 10 s cadence. It engages on the
-    # first poll that returns charging=1 (t=1545 -- the car left the awake
+    # Charging keeps the car active: fast 10 s cadence. The first poll that
+    # returns charging=1 is t=1535; the fast cadence starts at t=1545 (the car
     # idle window before t=900, so until then the sleep cadence applies, and
     # a charge state older than the active-freshness floor cannot count as
     # active), then every poll keeps the state fresh.

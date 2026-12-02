@@ -192,6 +192,11 @@ bool Scenario::loadFromFile(const std::string &path)
         // Tesla BLE vehicle-data source: the sub-series answer the feed's
         // polls (see sim/peer.cpp). Each one is optional.
         JsonObjectConst ble = inputs["tesla_ble"].as<JsonObjectConst>();
+        if (ble.isNull()) {
+          std::cerr << "Scenario: invalid inputs.tesla_ble for peer " << p.id
+                    << " (expected an object)" << std::endl;
+          return false;
+        }
         const std::pair<const char *, TimeSeries *> ble_series[] = {
             {"soc", &p.tesla_ble_soc},
             {"range", &p.tesla_ble_range},

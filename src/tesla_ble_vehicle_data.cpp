@@ -82,7 +82,7 @@ TeslaBleVehicleData::on_vehicle_status(const TeslaBleVehicleStatusData &s, uint3
       now_ms - _last_vehicle_status_ms <= status_freshness_ms();
 
   const bool asleep = !s.has_sleep_status || s.is_asleep;
-  if(!s.has_sleep_status || s.is_asleep) {
+  if(asleep) {
     begin_probe_window(now_ms, 0);
     _probe_poll_pending = false;
   } else if((!fresh || _was_asleep) &&

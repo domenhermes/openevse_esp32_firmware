@@ -99,8 +99,9 @@ void Peer::applyInputs(long t_sec)
 
     if (decision.infotainment_poll) {
       // NO_WAKE_SKIP: a sleeping car does not answer telemetry polls, so the
-      // car only answers while the asleep series says it is awake (no asleep
-      // series = the scenario does not model sleep, the car always answers).
+      // car only answers while the asleep series says it is awake. A tesla_ble
+      // input without an asleep series never delivers a vehicle status either,
+      // so the feed treats the car as asleep and no poll fires at all.
       const bool car_awake = _scenario.tesla_ble_asleep.empty() ||
           _scenario.tesla_ble_asleep.valueAt(t_sec) <= 0.5;
       if (!car_awake) {

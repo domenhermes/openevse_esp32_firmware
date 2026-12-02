@@ -64,8 +64,8 @@ struct PeerScenario
   // as the firmware) are answered with these series. soc/range/charge_limit
   // in the car's units (percent / rated miles / percent), eta in minutes,
   // charging and asleep as 1/0. An absent asleep series means the VCSEC
-  // sleep status is never reported (the feed then treats the car as asleep
-  // and stays on the sleep cadence).
+  // sleep status is never reported: the feed then treats the car as asleep
+  // and no infotainment poll fires at all.
   bool has_tesla_ble = false;
   TimeSeries tesla_ble_soc;
   TimeSeries tesla_ble_range;

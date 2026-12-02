@@ -221,6 +221,12 @@ bool TeslaBleClient::begin(const char *address, const char *vin, uint8_t addr_ty
 
   nimble_client_ = NimBLEDevice::createClient();
   if (!nimble_client_) {
+    // Leave the object consistent with the stopped state, or is_running()
+    // stays true forever and only the next config change can recover.
+    vehicle_data_ = nullptr;
+    vehicle_ = nullptr;
+    ble_adapter_ = nullptr;
+    storage_ = nullptr;
     return false;
   }
   nimble_client_->setClientCallbacks(this, false);
@@ -232,17 +238,23 @@ bool TeslaBleClient::begin(const char *address, const char *vin, uint8_t addr_ty
 
 void TeslaBleClient::stop()
 {
+  // Reset our state exactly once, while vehicle_/vehicle_data_ are still
+  // valid. NimBLE runs disconnect asynchronously (ble_gap_terminate) and
+  // fires onDisconnect from its host task, which can beat us here --
+  // connection_lost()'s established_.exchange() makes whichever call runs
+  // first do the reset and the other one a no-op.
+  connection_lost();
+  link_connected_ = false;
+
   if (nimble_client_) {
-    if (link_connected_) {
-      nimble_client_->disconnect();
-    }
-    // deleteClient frees the GATT client; a re-begin creates a fresh one.
+    nimble_client_->disconnect();
+    // deleteClient marks the object self-delete-on-disconnect when it is
+    // still connected/disconnecting, so the library frees it on the host
+    // task after onDisconnect has run; a re-begin creates a fresh one.
     NimBLEDevice::deleteClient(nimble_client_);
     nimble_client_ = nullptr;
   }
-  connection_lost();
-  established_ = false;
-  link_connected_ = false;
+
   vehicle_data_ = nullptr;
   vehicle_ = nullptr;
   ble_adapter_ = nullptr;
@@ -253,9 +265,12 @@ bool TeslaBleClient::write_frame(const std::vector<uint8_t> &data)
 {
   // Whole-frame admission: only queue complete frames, so a rejected write
   // never leaves half a frame in flight. A false return surfaces to the
-  // library as a failed attempt and it retries the frame.
+  // library as a failed attempt and it retries the frame. tx_chunks_ is
+  // cleared from NimBLE's host task on disconnect, so admission checks and
+  // the emplace loop are one critical section.
   const size_t chunks = (data.size() + TX_CHUNK_LENGTH - 1) / TX_CHUNK_LENGTH;
-  if (!is_connected() || tx_chunks_.size() + chunks > TX_MAX_CHUNKS) {
+  std::lock_guard<std::mutex> lock(queue_mutex_);
+  if (!established_ || tx_chunks_.size() + chunks > TX_MAX_CHUNKS) {
     return false;
   }
 
@@ -273,16 +288,55 @@ void TeslaBleClient::schedule_reconnect()
 
 void TeslaBleClient::connection_lost()
 {
-  write_char_ = nullptr;
-  read_char_ = nullptr;
-  tx_chunks_.clear();
-  if (established_) {
-    established_ = false;
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    write_char_ = nullptr;
+    read_char_ = nullptr;
+    tx_chunks_.clear();
+    rx_frames_.clear();
+  }
+  // exchange() makes the stop()-vs-async-onDisconnect race a no-op for the
+  // loser: exactly one caller runs the reset below, and only it may still
+  // assume vehicle_/vehicle_data_ are non-null.
+  if (established_.exchange(false)) {
     // Resets peer sessions and pending requests for the next connection.
     vehicle_->set_connected(false);
     vehicle_data_->on_link_lost(millis());
   }
   schedule_reconnect();
+}
+
+// Notify callback (NimBLE host task): park the payload for the loop task.
+// The queue is bounded; at capacity the loop task has stalled and the stream
+// is unrecoverable, so drop the notification rather than grow without limit.
+void TeslaBleClient::enqueue_rx_frame(std::vector<uint8_t> &&frame)
+{
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (rx_frames_.size() < RX_MAX_FRAMES) {
+      rx_frames_.push_back(std::move(frame));
+      return;
+    }
+  }
+  DBUGLN("[TeslaBLE] RX queue overflow, dropping notification");
+}
+
+// loop task: replay the buffered notifications into the library. All library
+// calls (and the EvseManager setters / event_send they trigger) run here.
+void TeslaBleClient::drain_rx_queue()
+{
+  while (vehicle_) {
+    std::vector<uint8_t> frame;
+    {
+      std::lock_guard<std::mutex> lock(queue_mutex_);
+      if (rx_frames_.empty()) {
+        return;
+      }
+      frame = std::move(rx_frames_.front());
+      rx_frames_.pop_front();
+    }
+    vehicle_->on_rx_data(std::move(frame));
+  }
 }
 
 void TeslaBleClient::connected_setup()
@@ -302,8 +356,11 @@ void TeslaBleClient::connected_setup()
     return;
   }
 
+  // The callback runs on NimBLE's host task; buffering the payload here and
+  // letting loop() drain_rx_queue() keeps every library call (and therefore
+  // the EvseManager setters and event_send) on the loop task.
   if (!read_char_->subscribe(true, [this](NimBLERemoteCharacteristic *, uint8_t *data, size_t length, bool) {
-        vehicle_->on_rx_data(std::vector<uint8_t>(data, data + length));
+        enqueue_rx_frame(std::vector<uint8_t>(data, data + length));
       })) {
     DEBUG_PORT.printf("[TeslaBLE] notify subscription failed, retrying\n");
     nimble_client_->disconnect();
@@ -317,15 +374,28 @@ void TeslaBleClient::connected_setup()
 
 void TeslaBleClient::drain_tx_queue()
 {
-  if (tx_chunks_.empty() || !write_char_) {
-    return;
-  }
-  auto &chunk = tx_chunks_.front();
-  // write without response: the Tesla characteristic does not ack writes.
-  // One chunk per loop() iteration, like the ESPHome reference adapter -- a
-  // failed write stays queued and is retried on the next loop() iteration.
-  if (write_char_->writeValue(chunk.data(), chunk.size(), false)) {
+  // tx_chunks_ is also cleared from NimBLE's host task (onDisconnect ->
+  // connection_lost), so the head chunk and the characteristic pointer are
+  // taken under the mutex and the blocking write runs outside it. A failed
+  // write stays queued and is retried on the next loop() iteration.
+  std::vector<uint8_t> chunk;
+  NimBLERemoteCharacteristic *write_char = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    if (tx_chunks_.empty() || !write_char_) {
+      return;
+    }
+    chunk = std::move(tx_chunks_.front());
     tx_chunks_.pop_front();
+    write_char = write_char_;
+  }
+  // write without response: the Tesla characteristic does not ack writes.
+  if (!write_char->writeValue(chunk.data(), chunk.size(), false) && established_) {
+    // Put it back at the head, ahead of anything write_frame() queued
+    // meanwhile. After a disconnect (established_ false) the queue was
+    // cleared; do not resurrect stale chunks into the next connection.
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    tx_chunks_.push_front(std::move(chunk));
   }
 }
 
@@ -341,8 +411,12 @@ void TeslaBleClient::run_polls(uint32_t now_ms)
       vehicle_data_->poll(now_ms, established_,
                           vehicle_->pending_command_count() > 0);
 
-  // Telemetry never wakes the car: both poll kinds go out NO_WAKE_SKIP, like
-  // the ESPHome reference component.
+  // Telemetry never wakes the car: both poll kinds go out NO_WAKE_SKIP. The
+  // ESPHome reference component uses NO_WAKE_SKIP for the asleep state and
+  // WAKE_IF_NEEDED otherwise; we pin both kinds to NO_WAKE_SKIP so a
+  // configured cadence can never wake an infotainment-asleep car from the
+  // data source alone (a deliberate deviation, this firmware is a wallbox,
+  // not the car's companion app).
   if (decision.vcsec_poll) {
     vehicle_->vcsec_poll(TeslaBLE::WakePolicy::NO_WAKE_SKIP);
   }
@@ -383,6 +457,9 @@ void TeslaBleClient::loop()
     }
   }
 
+  // Notifications buffered by the host task are replayed here, so the
+  // library and everything downstream of it runs on the loop task.
+  drain_rx_queue();
   drain_tx_queue();
   vehicle_->loop();
   run_polls(millis());
