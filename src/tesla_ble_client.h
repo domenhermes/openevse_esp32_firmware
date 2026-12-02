@@ -38,8 +38,9 @@
 #define TESLA_BLE_READ_UUID "00000213-b2d1-43f0-9b88-960cebf8b91e"
 
 // Persistence layer for the TeslaBLE library: blob storage in the "tesla_ble"
-// NVS namespace. The library's keys are longer than NVS allows (15 chars), so
-// they are mapped the same way the ESPHome component maps them.
+// NVS namespace, which already scopes our keys -- the only indirection is
+// renaming the one library key longer than NVS's 15-char key cap
+// ("session_infotainment", 20 chars).
 class TeslaBleNvsStorage : public TeslaBLE::StorageAdapter
 {
   public:

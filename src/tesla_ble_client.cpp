@@ -52,18 +52,15 @@ bool TeslaBleNvsStorage::begin()
   return true;
 }
 
+// Only "session_infotainment" (20 chars) exceeds NVS's 15-char key cap; the
+// other library keys are used as-is. The shortened name must stay stable
+// because NVS data outlives firmware upgrades.
 const char *TeslaBleNvsStorage::map_key(const std::string &key) const
 {
-  if (key == "session_vcsec") {
-    return "tk_vcsec";
-  }
   if (key == "session_infotainment") {
-    return "tk_infotainment";
+    return "infotainment";
   }
-  if (key == "private_key") {
-    return "private_key";
-  }
-  return nullptr;
+  return key.c_str();
 }
 
 bool TeslaBleNvsStorage::load(const std::string &key, std::vector<uint8_t> &buffer)
@@ -71,17 +68,13 @@ bool TeslaBleNvsStorage::load(const std::string &key, std::vector<uint8_t> &buff
   if (!handle_) {
     return false;
   }
-  const char *nvs_key = map_key(key);
-  if (!nvs_key) {
-    return false;
-  }
 
   size_t size = 0;
-  if (nvs_get_blob(handle_, nvs_key, nullptr, &size) != ESP_OK || size == 0) {
+  if (nvs_get_blob(handle_, map_key(key), nullptr, &size) != ESP_OK || size == 0) {
     return false;
   }
   buffer.resize(size);
-  return nvs_get_blob(handle_, nvs_key, buffer.data(), &size) == ESP_OK;
+  return nvs_get_blob(handle_, map_key(key), buffer.data(), &size) == ESP_OK;
 }
 
 bool TeslaBleNvsStorage::save(const std::string &key, const std::vector<uint8_t> &buffer)
@@ -89,12 +82,8 @@ bool TeslaBleNvsStorage::save(const std::string &key, const std::vector<uint8_t>
   if (!handle_) {
     return false;
   }
-  const char *nvs_key = map_key(key);
-  if (!nvs_key) {
-    return false;
-  }
 
-  if (nvs_set_blob(handle_, nvs_key, buffer.data(), buffer.size()) != ESP_OK) {
+  if (nvs_set_blob(handle_, map_key(key), buffer.data(), buffer.size()) != ESP_OK) {
     return false;
   }
   return nvs_commit(handle_) == ESP_OK;
@@ -105,15 +94,20 @@ bool TeslaBleNvsStorage::remove(const std::string &key)
   if (!handle_) {
     return false;
   }
-  const char *nvs_key = map_key(key);
-  if (!nvs_key) {
-    return false;
-  }
 
-  if (nvs_erase_key(handle_, nvs_key) != ESP_OK) {
+  if (nvs_erase_key(handle_, map_key(key)) != ESP_OK) {
     return false;
   }
   return nvs_commit(handle_) == ESP_OK;
+}
+
+// ---------------------------------------------------------------------------
+// TeslaBleBleAdapter
+// ---------------------------------------------------------------------------
+
+bool TeslaBleBleAdapter::write(const std::vector<uint8_t> &data)
+{
+  return client_ && client_->write_frame(data);
 }
 
 // ---------------------------------------------------------------------------
