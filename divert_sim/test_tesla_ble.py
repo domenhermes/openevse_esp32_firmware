@@ -60,7 +60,7 @@ def test_cadence_follows_wake_state():
     assert not _polls_between(rows, 305, 695)
 
     # Charging keeps the car active: fast 10 s cadence. The first poll that
-    # returns charging=1 is t=1535; the fast cadence starts at t=1545 (the car
+    # returns charging=1 is t=1515; the fast cadence starts at t=1525 (the car
     # idle window before t=900, so until then the sleep cadence applies, and
     # a charge state older than the active-freshness floor cannot count as
     # active), then every poll keeps the state fresh.

@@ -21,8 +21,8 @@ Choose a data source under Settings → Vehicle:
   Telemetry polls never wake the car; the cadence backs off once the car is
   idle so it can sleep. Range is reported in rated miles like the Tesla
   account source, so pair it with the `mqtt_vehicle_range_miles` flag.
-  Configuring the source and pairing the BLE key are done from the web UI
-  (charger-generated key, approved on the car's touchscreen).
+  The BLE key is a shared secret registered on the car: the charger-side
+  pairing UI (key generation + whitelist send) ships separately.
 - **MQTT** — point the SOC / range / ETA / charge-limit topics at any source
   you already have (Home Assistant car integrations, evcc, custom scripts).
 - **OCPP** — where the CSMS supplies vehicle data.
