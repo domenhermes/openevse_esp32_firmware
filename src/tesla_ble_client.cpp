@@ -242,9 +242,11 @@ void TeslaBleClient::stop()
   // valid. NimBLE runs disconnect asynchronously (ble_gap_terminate) and
   // fires onDisconnect from its host task, which can beat us here --
   // connection_lost()'s established_.exchange() makes whichever call runs
-  // first do the reset and the other one a no-op.
+  // first mark the reset pending and the other one a no-op. stop() runs the
+  // reset synchronously (it is on a loop-side task), then stops the link.
   connection_lost();
   link_connected_ = false;
+  drain_link_reset();
 
   if (nimble_client_) {
     nimble_client_->disconnect();
@@ -283,7 +285,9 @@ bool TeslaBleClient::write_frame(const std::vector<uint8_t> &data)
 
 void TeslaBleClient::schedule_reconnect()
 {
-  reconnect_at_ = millis() + RECONNECT_DELAY_MS;
+  // May run on NimBLE's host task (onConnectFail/onDisconnect); the loop task
+  // reads it via the atomic.
+  reconnect_at_.store(millis() + RECONNECT_DELAY_MS, std::memory_order_relaxed);
 }
 
 void TeslaBleClient::connection_lost()
@@ -296,14 +300,26 @@ void TeslaBleClient::connection_lost()
     rx_frames_.clear();
   }
   // exchange() makes the stop()-vs-async-onDisconnect race a no-op for the
-  // loser: exactly one caller runs the reset below, and only it may still
-  // assume vehicle_/vehicle_data_ are non-null.
+  // loser: exactly one caller marks the reset pending. The reset itself
+  // (library set_connected + on_link_lost) runs on the loop task via
+  // drain_link_reset(), never on NimBLE's host task.
   if (established_.exchange(false)) {
+    link_reset_pending_ = true;
+  }
+  schedule_reconnect();
+}
+
+// loop task (or stop(), which runs on the task calling it): apply the reset
+// a lost link stands for. vehicle_/vehicle_data_ are guaranteed non-null
+// while link_reset_pending_ is set: only stop()/begin-failure null them, and
+// both drain the flag first.
+void TeslaBleClient::drain_link_reset()
+{
+  if (link_reset_pending_.exchange(false)) {
     // Resets peer sessions and pending requests for the next connection.
     vehicle_->set_connected(false);
     vehicle_data_->on_link_lost(millis());
   }
-  schedule_reconnect();
 }
 
 // Notify callback (NimBLE host task): park the payload for the loop task.
@@ -348,9 +364,21 @@ void TeslaBleClient::connected_setup()
     return;
   }
 
-  write_char_ = service->getCharacteristic(NimBLEUUID(TESLA_BLE_WRITE_UUID));
-  read_char_ = service->getCharacteristic(NimBLEUUID(TESLA_BLE_READ_UUID));
-  if (!write_char_ || !read_char_) {
+  // connected_setup() runs on the loop task, but onDisconnect (host task)
+  // clears the characteristic pointers under queue_mutex_, so the lookup
+  // results go in under the same lock.
+  NimBLERemoteCharacteristic *write_char = nullptr;
+  NimBLERemoteCharacteristic *read_char = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(queue_mutex_);
+    write_char = service->getCharacteristic(NimBLEUUID(TESLA_BLE_WRITE_UUID));
+    read_char = service->getCharacteristic(NimBLEUUID(TESLA_BLE_READ_UUID));
+    if (write_char && read_char) {
+      write_char_ = write_char;
+      read_char_ = read_char;
+    }
+  }
+  if (!write_char || !read_char) {
     DEBUG_PORT.printf("[TeslaBLE] vehicle characteristics not found, retrying\n");
     nimble_client_->disconnect();
     return;
@@ -359,7 +387,7 @@ void TeslaBleClient::connected_setup()
   // The callback runs on NimBLE's host task; buffering the payload here and
   // letting loop() drain_rx_queue() keeps every library call (and therefore
   // the EvseManager setters and event_send) on the loop task.
-  if (!read_char_->subscribe(true, [this](NimBLERemoteCharacteristic *, uint8_t *data, size_t length, bool) {
+  if (!read_char->subscribe(true, [this](NimBLERemoteCharacteristic *, uint8_t *data, size_t length, bool) {
         enqueue_rx_frame(std::vector<uint8_t>(data, data + length));
       })) {
     DEBUG_PORT.printf("[TeslaBLE] notify subscription failed, retrying\n");
@@ -438,9 +466,13 @@ void TeslaBleClient::loop()
     return;
   }
 
+  // Apply a link reset the host task marked pending before anything else
+  // touches the library or the feed.
+  drain_link_reset();
+
   if (!link_connected_) {
-    if ((long)(millis() - reconnect_at_) >= 0) {
-      reconnect_at_ = millis() + RECONNECT_DELAY_MS;
+    if ((long)(millis() - reconnect_at_.load(std::memory_order_relaxed)) >= 0) {
+      reconnect_at_.store(millis() + RECONNECT_DELAY_MS, std::memory_order_relaxed);
       // deleteAttributes clears the stale service/characteristic objects from
       // the previous connection.
       nimble_client_->connect(peer_address_, true, true, true);

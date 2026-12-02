@@ -117,7 +117,9 @@ class TeslaBleClient : public NimBLEClientCallbacks
       }
     }
 
-    // /status helpers, backed by TeslaBleVehicleData.
+    // /status helpers, backed by TeslaBleVehicleData. awake_state() reports
+    // what the vehicle last said about its sleep state (or the no-status
+    // fallback), not a live measurement.
     int awake_state() const { return vehicle_data_ ? vehicle_data_->awake_state() : -1; }
     uint32_t seconds_since_data(uint32_t now_ms) const
     {
@@ -134,6 +136,7 @@ class TeslaBleClient : public NimBLEClientCallbacks
     bool write_frame(const std::vector<uint8_t> &data);
     void connected_setup();
     void connection_lost();
+    void drain_link_reset();
     void schedule_reconnect();
     void enqueue_rx_frame(std::vector<uint8_t> &&frame);
     void drain_rx_queue();
@@ -172,9 +175,10 @@ class TeslaBleClient : public NimBLEClientCallbacks
     NimBLERemoteCharacteristic *read_char_ = nullptr;
 
     // NimBLE fires the notify callbacks and onConnect/onDisconnect from its
-    // host task, so everything they touch is either moved onto the loop task
-    // via rx_frames_ or guarded below. All library calls (on_rx_data, loop,
-    // polls, write_frame) happen on the loop task only.
+    // host task, so everything they touch is atomics, mutex-guarded, or
+    // drained onto the loop task (rx_frames_, link_reset_pending_). All
+    // library calls (on_rx_data, loop, polls, write_frame, set_connected)
+    // happen on the loop task only.
     std::mutex queue_mutex_;
     std::deque<std::vector<uint8_t>> rx_frames_;
     std::deque<std::vector<uint8_t>> tx_chunks_;
@@ -182,7 +186,10 @@ class TeslaBleClient : public NimBLEClientCallbacks
     NimBLEAddress peer_address_;
     std::atomic<bool> link_connected_ = false;
     std::atomic<bool> established_ = false;
-    uint32_t reconnect_at_ = 0;
+    // Set by the host-task disconnect path; loop() (or stop()) runs the
+    // vehicle reset it stands for, so the library never sees a host-task call.
+    std::atomic<bool> link_reset_pending_ = false;
+    std::atomic<uint32_t> reconnect_at_ = 0;
 };
 
 // Global instance
